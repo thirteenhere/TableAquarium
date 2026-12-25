@@ -83,7 +83,8 @@ button.on{background:#0e9bb5;border-color:#bff3ff}
 <label><input type="checkbox" data-gfx="7"> 8 Volumetric light rays</label>
 <label><input type="checkbox" data-gfx="8"> 9 Water distortion</label>
 <label><input type="checkbox" data-gfx="9"> 10 Bloom + god rays</label>
-<label><input type="checkbox" data-gfx="10"> 11 Motion trail</label></div>
+<label><input type="checkbox" data-gfx="10"> 11 Motion trail</label>
+<label><input type="checkbox" data-gfx="11"> 12 Water depth / density</label></div>
 <div id="bar">
 <button id="feedBtn">🍽️ Feed</button>
 <button id="ballBtn">🪩 Drop ball</button>
@@ -98,7 +99,7 @@ import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
 import {mergeGeometries} from 'three/addons/utils/BufferGeometryUtils.js';
 import FastNoiseLite from './FastNoiseLite.js';
 import {BETTA_B64} from './betta-model.js';
-// table-aquarium-v3-betta-only: Recast nav for betta only; v2 fish-nav; v1: cheap defaults (gfx 1+8), DPR cap 1.25, dynamic quality
+// table-aquarium-v4-water-depth: volume tint+haze+plankton; v3-betta-only: Recast nav for betta only; v2 fish-nav; v1: cheap defaults (gfx 1+8), DPR cap 1.25, dynamic quality
 const params=new URLSearchParams(location.search);
 let SAFE=params.get('safe')==='1';
 try{if(sessionStorage.getItem('table-aqua-safe')==='1')SAFE=true}catch(e){}
@@ -398,29 +399,38 @@ const bubData=[];for(let i=0;i<BUB_N;i++)bubData.push({
  s:.5+Math.random()*1.3,v:.32+Math.random()*.45,ph:Math.random()*6.28});
 
 // ---- water volume + animated surface + glass + rim ----
-const waterUniforms={uTime:{value:0},uAmp:{value:.012},uTint:{value:new THREE.Color(0x2e8fb5)}};
+const waterUniforms={uTime:{value:0},uAmp:{value:.012},uTint:{value:new THREE.Color(0x2e8fb5)},
+ uDeep:{value:new THREE.Color(0x0a4a63)},uDepth:{value:1}};
 const waterVol=new THREE.Mesh(new THREE.BoxGeometry(TANK.w-.05,TANK.waterY-TANK.bottom,TANK.d-.05),
  new THREE.ShaderMaterial({transparent:true,depthWrite:false,side:THREE.BackSide,
   uniforms:waterUniforms,
   vertexShader:`varying vec3 vPos;void main(){vPos=position;
    gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}`,
-  fragmentShader:`uniform vec3 uTint;varying vec3 vPos;
+  fragmentShader:`uniform vec3 uTint,uDeep;uniform float uTime,uDepth;varying vec3 vPos;
    void main(){float h=clamp((vPos.y+0.93)/1.85,0.,1.);
-    vec3 c=mix(uTint*.55,uTint*1.15,h);
-    gl_FragColor=vec4(c,mix(.34,.13,h));}`}));
+    float back=clamp((0.88-vPos.z)/1.76,0.,1.); // 1 at back wall, 0 at front glass
+    float dens=uDepth*(.45+.55*back)*(1.15-.65*h);
+    float shimmer=.5+.5*sin(vPos.x*7.+uTime*.7+sin(vPos.y*9.-uTime*.5)*1.6);
+    vec3 c=mix(uDeep,uTint*1.12,h*.75+shimmer*.12);
+    float a=mix(.10,.40,clamp(dens,0.,1.))*(.85+.3*shimmer);
+    gl_FragColor=vec4(c,a);}`}));
 waterVol.position.y=(TANK.bottom+TANK.waterY)/2;waterVol.renderOrder=4;tankGroup.add(waterVol);
 const surfUniforms={uTime:{value:0},uAmp:{value:.012}};
 const surface=new THREE.Mesh(new THREE.PlaneGeometry(TANK.w-.05,TANK.d-.05,28,14),
  new THREE.ShaderMaterial({transparent:true,depthWrite:false,side:THREE.DoubleSide,
   uniforms:surfUniforms,
-  vertexShader:`uniform float uTime,uAmp;varying vec2 vUv;varying float vH;
+  vertexShader:`uniform float uTime,uAmp;varying vec2 vUv;varying float vH;varying vec3 vWorld;
    void main(){vUv=uv;vec3 p=position;
     float h=sin(p.x*4.2+uTime*1.9)*.5+sin(p.y*6.1-uTime*1.5)*.35+sin((p.x+p.y)*8.3+uTime*2.6)*.25;
-    p.z+=h*uAmp;vH=h;gl_Position=projectionMatrix*modelViewMatrix*vec4(p,1.);}`,
-  fragmentShader:`varying vec2 vUv;varying float vH;
-   void main(){vec3 c=mix(vec3(.35,.75,.88),vec3(.9,.99,1.),clamp(vH*.5+.5,0.,1.));
+    p.z+=h*uAmp;vH=h;vec4 wp=modelMatrix*vec4(p,1.);vWorld=wp.xyz;
+    gl_Position=projectionMatrix*viewMatrix*wp;}`,
+  fragmentShader:`uniform float uTime;varying vec2 vUv;varying float vH;varying vec3 vWorld;
+   void main(){vec3 V=normalize(cameraPosition-vWorld);
+    float fres=pow(1.-max(V.y,0.),2.2); // grazing angle = mirror-like
+    float spark=pow(max(sin(vUv.x*90.+uTime*2.2)*sin(vUv.y*70.-uTime*1.7),0.),6.);
+    vec3 c=mix(vec3(.30,.68,.84),vec3(.95,1.,1.),clamp(vH*.5+.5,0.,1.)*.6+fres*.55+spark*.8);
     float edge=smoothstep(0.,.06,vUv.x)*smoothstep(1.,.94,vUv.x)*smoothstep(0.,.1,vUv.y)*smoothstep(1.,.9,vUv.y);
-    gl_FragColor=vec4(c,.34*edge+.1);}`}));
+    gl_FragColor=vec4(c,(.30+.38*fres+.25*spark)*edge+.08);}`}));
 surface.rotation.x=-Math.PI/2;surface.position.y=TANK.waterY;surface.renderOrder=6;tankGroup.add(surface);
 const glassMat=new THREE.MeshPhysicalMaterial({color:0xd6f2f7,transparent:true,opacity:.1,
  roughness:.06,metalness:0,side:THREE.DoubleSide,depthWrite:false});
@@ -465,6 +475,42 @@ const backdrop=new THREE.Mesh(new THREE.PlaneGeometry(TANK.w-.04,TANK.h-.04),
     c+=vec3(.04,.07,.07)*sin(vUv.x*22.+vUv.y*6.);
     gl_FragColor=vec4(c,1.);}`}));
 backdrop.position.set(0,TANK.bottom+TANK.h/2,-TANK.d/2+.035);tankGroup.add(backdrop);
+// water depth: layered in-tank haze (depthTest => only hazes what's behind each layer)
+const hazeGroup=new THREE.Group();tankGroup.add(hazeGroup);
+const hazeMats=[];
+[[-.58,.20],[-.18,.13],[.22,.08]].forEach(([z,a])=>{
+ const m=new THREE.ShaderMaterial({transparent:true,depthWrite:false,
+  uniforms:{uColor:{value:new THREE.Color(0x1d7d9e)},uAlpha:{value:a},uTime:{value:0}},
+  vertexShader:'varying vec2 vUv;void main(){vUv=uv;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);}',
+  fragmentShader:`uniform vec3 uColor;uniform float uAlpha,uTime;varying vec2 vUv;
+   void main(){float g=mix(1.25,.45,vUv.y); // denser near bottom
+    float drift=.85+.3*sin(vUv.x*9.+uTime*.35+sin(vUv.y*7.-uTime*.25)*2.);
+    float edge=smoothstep(0.,.05,vUv.x)*smoothstep(1.,.95,vUv.x);
+    gl_FragColor=vec4(uColor,uAlpha*g*drift*edge);}`});
+ hazeMats.push(m);
+ const plane=new THREE.Mesh(new THREE.PlaneGeometry(TANK.w-.06,TANK.waterY-TANK.bottom),m);
+ plane.position.set(0,(TANK.bottom+TANK.waterY)/2,z);plane.renderOrder=3;hazeGroup.add(plane)});
+// floating micro-particles / plankton drifting with the current (1 draw)
+const PLANK_N=SAFE?160:340;
+const plankPos=new Float32Array(PLANK_N*3),plankSeed=new Float32Array(PLANK_N);
+for(let i=0;i<PLANK_N;i++){plankPos[i*3]=(Math.random()-.5)*(TANK.w-.2);
+ plankPos[i*3+1]=TANK.gravelY+.08+Math.random()*(TANK.waterY-TANK.gravelY-.16);
+ plankPos[i*3+2]=(Math.random()-.5)*(TANK.d-.2);plankSeed[i]=Math.random()*6.28}
+const plankGeo=new THREE.BufferGeometry();
+plankGeo.setAttribute('position',new THREE.BufferAttribute(plankPos,3));
+const plankton=new THREE.Points(plankGeo,new THREE.PointsMaterial({color:0xcfeef5,size:.02,
+ transparent:true,opacity:.5,depthWrite:false,sizeAttenuation:true}));
+plankton.frustumCulled=false;plankton.renderOrder=4;tankGroup.add(plankton);
+function updatePlankton(dt,t){const a=plankGeo.attributes.position.array;
+ for(let i=0;i<PLANK_N;i++){const j=i*3,sd=plankSeed[i];
+  a[j]+= (Math.sin(t*.35+sd+a[j+1]*2.1)*.028+.012)*dt;      // slow current ->
+  a[j+1]+=Math.sin(t*.5+sd*2.)*.016*dt;                      // gentle bob
+  a[j+2]+=Math.cos(t*.28+sd+a[j]*1.7)*.02*dt;
+  if(a[j]>TANK.w/2-.1)a[j]=-TANK.w/2+.1;
+  if(a[j+1]>TANK.waterY-.06)a[j+1]=TANK.gravelY+.1;
+  if(a[j+1]<TANK.gravelY+.05)a[j+1]=TANK.waterY-.1;
+  a[j+2]=THREE.MathUtils.clamp(a[j+2],-TANK.d/2+.08,TANK.d/2-.08)}
+ plankGeo.attributes.position.needsUpdate=true}
 // caustics: cheap animated shader on gravel + spill on table
 function causticMaterial(strength){return new THREE.ShaderMaterial({transparent:true,depthWrite:false,
  blending:THREE.AdditiveBlending,uniforms:{uTime:{value:0},uStrength:{value:strength}},
@@ -479,6 +525,10 @@ function causticMaterial(strength){return new THREE.ShaderMaterial({transparent:
 const causticMat=causticMaterial(.16);
 const caustics=new THREE.Mesh(new THREE.PlaneGeometry(TANK.w-.1,TANK.d-.1),causticMat);
 caustics.rotation.x=-Math.PI/2;caustics.position.y=TANK.gravelY+.012;caustics.renderOrder=3;tankGroup.add(caustics);
+const backCausticMat=causticMaterial(.22);
+const backCaustics=new THREE.Mesh(new THREE.PlaneGeometry(TANK.w-.08,TANK.waterY-TANK.bottom),backCausticMat);
+backCaustics.position.set(0,(TANK.bottom+TANK.waterY)/2,-TANK.d/2+.06);
+backCaustics.renderOrder=2;tankGroup.add(backCaustics);
 const spillMat=causticMaterial(.1);
 const spill=new THREE.Mesh(new THREE.PlaneGeometry(4.4,1.5),spillMat);
 spill.rotation.x=-Math.PI/2;spill.position.set(.2,.008,1.55);spill.renderOrder=2;scene.add(spill);
@@ -967,10 +1017,12 @@ decodeModel().then(buffer=>{
 }).catch(err=>{console.error(err);if(window.__loadFail)window.__loadFail('Could not load betta 😕');startRender()});
 
 // ---- graphics panel (11 toggles, cheap defaults 1+8) ----
-const GFX_KEY='table-aqua-gfx-v1';
-let gfx=[true,false,false,false,false,false,false,true,false,false,false];
-try{const saved=JSON.parse(localStorage.getItem(GFX_KEY));
- if(Array.isArray(saved)&&saved.length===11&&!SAFE)gfx=saved.map(Boolean)}catch(e){}
+const GFX_KEY='table-aqua-gfx-v2';
+let gfx=[true,false,false,false,false,false,false,true,false,false,false,true]; // 1+8+12 water depth
+try{const saved=JSON.parse(localStorage.getItem(GFX_KEY))||
+  JSON.parse(localStorage.getItem('table-aqua-gfx-v1'));
+ if(Array.isArray(saved)&&(saved.length===12||saved.length===11)&&!SAFE){
+  gfx=saved.map(Boolean);if(gfx.length===11)gfx.push(true)}}catch(e){}
 let prevGfx=null,qualityLevel=0;
 function applyGfx(){
  const prev=prevGfx||gfx.map(()=>null),changed=i=>prev[i]!==gfx[i];
@@ -988,8 +1040,15 @@ function applyGfx(){
   if(structural)m.needsUpdate=true}));
  guard('reflections',()=>{sheen.visible=!!gfx[2]&&qualityLevel<2;
   glassMat.opacity=gfx[2]?.16:.1;fresnel.visible=true});
- guard('caustics',()=>{causticMat.uniforms.uStrength.value=gfx[3]?.5:.16;
+ guard('caustics',()=>{const d=gfx[11]?1.7:1;
+  causticMat.uniforms.uStrength.value=(gfx[3]?.5:.17)*d;
+  backCausticMat.uniforms.uStrength.value=(gfx[3]?.34:.13)*d;
   spillMat.uniforms.uStrength.value=gfx[3]?.3:.1});
+ guard('waterdepth',()=>{const on=!!gfx[11];
+  waterUniforms.uDepth.value=on?1:.18;
+  hazeGroup.visible=on;plankton.visible=on&&qualityLevel<3;
+  backCaustics.visible=true;
+  rayMat.opacity=rayBase*(on?1.55:1)});
  if(changed(4))guard('plants',()=>{const tr=!!gfx[4];
   if(plantMat.transparent!==tr){plantMat.transparent=tr;plantMat.needsUpdate=true}
   plantMat.opacity=tr?.82:1;plantMat.emissiveIntensity=tr?1.6:.8});
@@ -1001,7 +1060,7 @@ function applyGfx(){
     .forEach(m=>m.needsUpdate=true)})}
   sun.castShadow=on});
  guard('bubbles',()=>{bubbles.count=gfx[6]?BUB_N:Math.floor(BUB_N*.55)});
- guard('rays',()=>{rayGroup.visible=!!gfx[7]});
+ guard('rays',()=>{rayGroup.visible=!!gfx[7];rayMat.opacity=rayBase*(gfx[11]?1.55:1)});
  guard('distort',()=>{surfUniforms.uAmp.value=gfx[8]?.03:.012});
  guard('bloom',async()=>{godGroup.visible=!!gfx[9];
   useComposer=!!gfx[9]&&qualityLevel<3&&!SAFE&&(composer?true:await ensureComposer())});
@@ -1010,7 +1069,7 @@ function applyGfx(){
  try{localStorage.setItem(GFX_KEY,JSON.stringify(gfx))}catch(e){}
 }
 // ---- day / evening / night ----
-let mode='day';
+let mode='day',rayBase=.075;
 function setMode(name){mode=name;
  document.querySelectorAll('[data-mode]').forEach(b=>b.classList.toggle('on',b.dataset.mode===name));
  const M={
@@ -1029,9 +1088,11 @@ function setMode(name){mode=name;
  winGlowMat.color.set(M.win);winHalo.material.opacity=M.halo;
  bulbMat.color.set(M.bulb);
  if(window.__lampHalo)window.__lampHalo.material.opacity=M.lampHalo;
- rayMat.opacity=M.ray;
+ rayBase=M.ray;rayMat.opacity=M.ray*(gfx[11]?1.55:1);
  if(window.__lightStrip)window.__lightStrip.material.color.set(M.strip);
  waterUniforms.uTint.value.set(M.water);
+ waterUniforms.uDeep.value.set(M.water).multiplyScalar(.32);
+ hazeMats.forEach(m=>m.uniforms.uColor.value.set(M.water));
  if(bloomPass)bloomPass.strength=name==='day'?.35:.55;
 }
 document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>setMode(b.dataset.mode));
@@ -1137,6 +1198,8 @@ function setQuality(level){if(level===qualityLevel&&frameNo>0)return;qualityLeve
  if(bloomPass)bloomPass.enabled=level<2;
  useComposer=!!gfx[9]&&level<3&&!SAFE&&!!composer;
  sheen.visible=!!gfx[2]&&level<2;
+ plankton.visible=!!gfx[11]&&level<3;
+ hazeGroup.children.forEach((h,i)=>h.visible=level<3||i===0);
  if(gfx[5]){const on=level<2&&!SAFE;
   if(renderer.shadowMap.enabled!==on){renderer.shadowMap.enabled=on;
    scene.traverse(o=>{if(o.material)(Array.isArray(o.material)?o.material:[o.material])
@@ -1161,6 +1224,9 @@ function animate(){
  plantUniforms.uTime.value=t;
  surfUniforms.uTime.value=t;waterUniforms.uTime.value=t;
  causticMat.uniforms.uTime.value=t;spillMat.uniforms.uTime.value=t*.8;
+ backCausticMat.uniforms.uTime.value=t*.9;
+ if(hazeGroup.visible)hazeMats.forEach(m=>m.uniforms.uTime.value=t);
+ if(plankton.visible&&frameNo%2===0)updatePlankton(dt*2,t);
  if(mixer)mixer.update(dt);
  if(!draggingBall)stepPhysics(dt);
  else window.__phys={ballY:+ballMesh.position.y.toFixed(3),
@@ -1171,8 +1237,8 @@ function animate(){
  if(frameNo%2===0){bubData.forEach((b,i)=>{
    b.y+=b.v*dt*2;if(b.y>TANK.waterY-.04){b.y=.4+Math.random()*.3;
     b.x=-1.34+(Math.random()-.5)*.14;b.z=-.7+(Math.random()-.5)*.14}
-   dummy.position.set(b.x+Math.sin(t*3+b.ph)*.02,b.y,b.z);
-   dummy.scale.setScalar(b.s);dummy.rotation.set(0,0,0);dummy.updateMatrix();
+   dummy.position.set(b.x+Math.sin(t*3.4+b.ph)*.028,b.y,b.z+Math.cos(t*2.7+b.ph)*.02);
+   dummy.scale.setScalar(b.s*(1+Math.sin(t*5+b.ph)*.14));dummy.rotation.set(0,0,0);dummy.updateMatrix();
    bubbles.setMatrixAt(i,dummy.matrix)});
   bubbles.instanceMatrix.needsUpdate=true}
  // food spin while sinking
