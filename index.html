@@ -98,7 +98,7 @@ import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
 import {mergeGeometries} from 'three/addons/utils/BufferGeometryUtils.js';
 import FastNoiseLite from './FastNoiseLite.js';
 import {BETTA_B64} from './betta-model.js';
-// table-aquarium-v1: cheap defaults (gfx 1+8), DPR cap 1.25, dynamic quality
+// table-aquarium-v2-fish-nav: Recast nav + school; v1: cheap defaults (gfx 1+8), DPR cap 1.25, dynamic quality
 const params=new URLSearchParams(location.search);
 let SAFE=params.get('safe')==='1';
 try{if(sessionStorage.getItem('table-aqua-safe')==='1')SAFE=true}catch(e){}
@@ -556,7 +556,7 @@ function dropFood(x,z,n){
   mesh.position.set(fx,fy,fz);mesh.rotation.set(Math.random()*3,Math.random()*3,0);
   scene.add(mesh);
   const d={mesh,body:makeBody('food',fx,fy,fz,.04),vel:new THREE.Vector3((Math.random()-.5)*.12,-.1,(Math.random()-.5)*.12),
-   r:.04,kind:'food',age:0,settled:false,wasAbove:true};
+   r:.04,kind:'food',age:0,settled:false,wasAbove:true,claimedBy:null};
   dyn.push(d);foods.push(d)}
  if(gfx[6])spawnRipple(x,z,false);
  attractFish(x,TANK.waterY-.25,z,4.5);
@@ -702,10 +702,325 @@ function maybePhysicsTest(){
 }
 setTimeout(maybePhysicsTest,4500); // fallback path also auto-tests
 
+// ---- fish agents + Recast navigation (tank floor-plan navmesh, Y eased separately) ----
+// Obstacles: rocks (shrunk, fish swim over low decor), driftwood, plant clusters, filter, heater
+const OBSTACLES=[...rockDefs.map(([x,y,z,r])=>[x,z,r*.57]),
+ [-.15,-.3,.2],[.25,-.34,.15],[-.5,-.28,.15],
+ [-1.5,-.55,.11],[-1.35,.55,.11],[1.5,-.6,.11],[1.45,.5,.11],[.2,-.68,.11],[-.85,-.62,.11],
+ [-1.56,-.72,.16],[1.58,-.7,.1]];
+let navQuery=null,navReady=false,navPaths=0,eatenCount=0;
+window.__nav={ready:false,paths:0};
+async function initRecastNav(){
+ try{
+  const core=await import('./recast/core.mjs');
+  const gen=await import('./recast/generators.mjs');
+  await core.init();
+  const pos=[],idx=[];
+  const quad=(a,b,c,d)=>{const s=pos.length/3;pos.push(...a,...b,...c,...d);idx.push(s,s+1,s+2,s,s+2,s+3)};
+  quad([-1.62,0,-.72],[-1.62,0,.72],[1.62,0,.72],[1.62,0,-.72]); // tank floor plan
+  for(const [x,z,r] of OBSTACLES){const x0=x-r,x1=x+r,z0=z-r,z1=z+r,h=.6;
+   quad([x0,h,z0],[x0,h,z1],[x1,h,z1],[x1,h,z0]);
+   quad([x0,0,z1],[x0,h,z1],[x1,h,z1],[x1,0,z1]);
+   quad([x1,0,z0],[x1,h,z0],[x0,h,z0],[x0,0,z0]);
+   quad([x0,0,z0],[x0,h,z0],[x0,h,z1],[x0,0,z1]);
+   quad([x1,0,z1],[x1,h,z1],[x1,h,z0],[x1,0,z0])}
+  const {success,navMesh}=gen.generateSoloNavMesh(pos,idx,{
+   cs:.04,ch:.04,walkableSlopeAngle:45,walkableHeight:6,walkableClimb:1,walkableRadius:1,
+   maxEdgeLen:12,maxSimplificationError:1.3,minRegionArea:8,mergeRegionArea:20,
+   maxVertsPerPoly:6,detailSampleDist:6,detailSampleMaxError:1});
+  if(success&&navMesh){navQuery=new core.NavMeshQuery(navMesh);navReady=true;
+   console.log('Recast navmesh ready')}
+ }catch(e){console.warn('Recast unavailable, steering fallback',e)}
+ window.__nav={ready:navReady,paths:navPaths};
+}
+initRecastNav();
+function navPath(from,to){
+ if(!navReady||!navQuery)return null;
+ try{const r=navQuery.computePath({x:from.x,y:0,z:from.z},{x:to.x,y:0,z:to.z},
+   {halfExtents:{x:.35,y:.5,z:.35}});
+  if(r.path&&r.path.length){navPaths++;window.__nav.paths=navPaths;
+   return r.path.map(p=>new THREE.Vector3(p.x,to.y,p.z))}}catch(e){}
+ return null;
+}
+const wrapAngle=a=>{while(a>Math.PI)a-=Math.PI*2;while(a<-Math.PI)a+=Math.PI*2;return a};
+const horizDist=(a,b)=>Math.hypot(a.x-b.x,a.z-b.z);
+const agents=[];
+function makeAgent(kind,group,pos,o){
+ const a={kind,group,pos:pos.clone(),heading:o.heading||0,speed:0,turnVel:0,roll:0,pitch:0,vy:0,
+  goal:pos.clone(),path:[],pathIdx:0,pathTimer:Math.random()*.6,pathGoal:new THREE.Vector3(1e9,0,0),
+  state:'idle',stateT:0,idleT:.4+Math.random()*1.5,claimed:null,flareT:0,
+  cruise:o.cruise,maxSpeed:o.maxSpeed,maxTurn:o.maxTurn,accel:o.accel,eatR:o.eatR,mouth:o.mouth,
+  bounds:o.bounds,phase:Math.random()*6.28,offset:o.offset||new THREE.Vector3(),
+  tail:o.tail||null,inner:o.inner||null,bobAmp:o.bobAmp??.012};
+ agents.push(a);return a;
+}
+function setGoal(a,goal,state){
+ a.goal.copy(goal);a.state=state;a.stateT=0;a.path=[];a.pathIdx=0;a.pathTimer=0;
+}
+function refreshPath(a){
+ const p=navPath(a.pos,a.goal);
+ a.path=p&&p.length?p:[a.goal.clone()];
+ if(a.path[a.path.length-1].distanceTo(a.goal)>.06)a.path.push(a.goal.clone());
+ while(a.path.length>1&&horizDist(a.path[0],a.pos)<.13)a.path.shift();
+ a.pathIdx=0;a.pathGoal.copy(a.goal);a.pathTimer=.75+Math.random()*.4;
+}
+function insideObstacle(x,z,pad){
+ return OBSTACLES.some(([ox,oz,r])=>Math.hypot(x-ox,z-oz)<r+pad);
+}
+function pickWander(a){
+ const b=a.bounds;let best=null,bestD=-1;
+ for(let i=0;i<14;i++){
+  const x=(Math.random()*2-1)*b.x*.94,z=(Math.random()*2-1)*b.z*.94;
+  const y=b.yMin+Math.random()*(b.yMax-b.yMin);
+  if(insideObstacle(x,z,.1))continue;
+  const d=Math.hypot(x-a.pos.x,z-a.pos.z);
+  if(d>bestD){bestD=d;best=new THREE.Vector3(x,y,z)}
+  if(d>1.05)break; // prefer a real trip across the tank, not a local loop
+ }
+ setGoal(a,best||new THREE.Vector3(0,(b.yMin+b.yMax)/2,0),'wander');
+}
+// schooling centre the tetras/guppies loosely follow
+const school={pos:new THREE.Vector3(.25,1.18,.05),target:new THREE.Vector3(-.85,1.28,-.12),timer:0};
+function updateSchool(dt){
+ school.timer-=dt;
+ const d=school.pos.distanceTo(school.target);
+ if(d<.22||school.timer<0){
+  school.timer=7+Math.random()*6;
+  for(let i=0;i<10;i++){
+   const x=(Math.random()*2-1)*1.15,z=(Math.random()*2-1)*.42,y=.85+Math.random()*.65;
+   if(Math.hypot(x-school.pos.x,z-school.pos.z)>.95&&!insideObstacle(x,z,.12)){
+    school.target.set(x,y,z);break}}
+ }
+ const sp=.3*THREE.MathUtils.clamp(d/.7,.25,1);
+ if(d>.01)school.pos.addScaledVector(
+  _v.copy(school.target).sub(school.pos).normalize(),Math.min(d,sp*dt));
+}
+// nearest fish claims each flake; corys take settled/bottom flakes
+function assignFood(){
+ agents.forEach(a=>{if(a.claimed&&(!foods.includes(a.claimed)||
+   (a.kind!=='cory'&&a.claimed.settled&&a.claimed.mesh.position.y<.5)||
+   (a.state==='food'&&a.stateT>14))){
+  if(a.claimed.claimedBy===a)a.claimed.claimedBy=null;
+  a.claimed=null;if(a.state==='food'){a.state='idle';a.idleT=.3}}});
+ foods.forEach(f=>{if(f.claimedBy&&f.claimedBy.claimed!==f)f.claimedBy=null});
+ const pairs=[];
+ foods.forEach(f=>{if(f.claimedBy||f.mesh.position.y>TANK.waterY+.06)return;
+  agents.forEach(a=>{if(!a.group||a.claimed)return;
+   if(a.kind==='cory'&&f.mesh.position.y>.78)return; // corys wait for sinking flakes
+   if(a.kind!=='cory'&&f.settled&&f.mesh.position.y<.5)return; // leave gravel flakes to corys
+   const d=a.pos.distanceTo(f.mesh.position);
+   if(d<3)pairs.push([d,a,f])})});
+ pairs.sort((p,q)=>p[0]-q[0]);
+ pairs.forEach(([d,a,f])=>{if(!a.claimed&&!f.claimedBy){
+  a.claimed=f;f.claimedBy=a;setGoal(a,f.mesh.position,'food')}});
+}
+function eatFlake(a,f){
+ burst(f.mesh.position.clone(),5,.35);
+ scene.remove(f.mesh);removeDyn(f);
+ const i=foods.indexOf(f);if(i>=0)foods.splice(i,1);
+ if(f.claimedBy)f.claimedBy.claimed=null;
+ a.claimed=null;eatenCount++;
+ a.state='idle';a.idleT=.35+Math.random()*.7;a.stateT=0;
+}
+// ---- small procedural fish (tetras / guppies / corys), nose = +Z ----
+const _sphere=new THREE.SphereGeometry(.5,14,10);
+const _eyeMat=new THREE.MeshBasicMaterial({color:0x101418});
+function makeSmallFish(kind,bodyC,stripeC,tailC,len){
+ const group=new THREE.Group(),inner=new THREE.Group();group.add(inner);
+ const bodyMat=new THREE.MeshStandardMaterial({color:bodyC,roughness:.32,metalness:.35,
+  emissive:new THREE.Color(bodyC).multiplyScalar(.14)});
+ const body=new THREE.Mesh(_sphere,bodyMat);
+ const w=kind==='cory'?.34:kind==='guppy'?.27:.23,h=kind==='cory'?.36:.44;
+ body.scale.set(len*w,len*h,len);body.castShadow=true;inner.add(body);
+ const stripe=new THREE.Mesh(new THREE.BoxGeometry(len*w+.012,len*.055,len*.66),
+  new THREE.MeshStandardMaterial({color:stripeC,roughness:.3,emissive:stripeC,emissiveIntensity:.55}));
+ stripe.position.set(0,len*.045,-len*.04);inner.add(stripe);
+ const eyeGeo=mergeGeometries([
+  new THREE.SphereGeometry(len*.052,8,6).translate(len*w*.42,len*.07,len*.34),
+  new THREE.SphereGeometry(len*.052,8,6).translate(-len*w*.42,len*.07,len*.34)]);
+ inner.add(new THREE.Mesh(eyeGeo,_eyeMat));
+ const tailMat=new THREE.MeshStandardMaterial({color:tailC,roughness:.4,side:THREE.DoubleSide,
+  transparent:true,opacity:.92,emissive:new THREE.Color(tailC).multiplyScalar(.22)});
+ const tail=new THREE.Group();tail.position.z=-len*.42;inner.add(tail);
+ if(kind==='guppy'){ // big fan tail
+  const fan=new THREE.Mesh(new THREE.CircleGeometry(len*.34,14),tailMat);
+  fan.rotation.y=Math.PI/2;fan.scale.set(1,1.15,1);fan.position.z=-len*.3;tail.add(fan);
+ }else{ // forked tail: two flattened cones
+  [-1,1].forEach(s=>{const c=new THREE.Mesh(new THREE.ConeGeometry(len*.13,len*.34,8),tailMat);
+   c.rotation.x=-Math.PI/2;c.rotation.y=s*.42;c.scale.x=.28;
+   c.position.set(s*len*.05,0,-len*.15);tail.add(c)});
+ }
+ const dorsal=new THREE.Mesh(new THREE.ConeGeometry(len*.11,len*.24,8),tailMat);
+ dorsal.scale.x=.25;dorsal.position.set(0,len*h*.62,-len*.08);inner.add(dorsal);
+ if(kind==='cory'){ // whisker barbels
+  const barMat=new THREE.MeshBasicMaterial({color:0xe8dcc4});
+  [-1,1].forEach(s=>{const b=new THREE.Mesh(new THREE.CylinderGeometry(.006,.003,len*.3,5),barMat);
+   b.position.set(s*len*.09,-len*.06,len*.52);b.rotation.x=Math.PI/2.3;b.rotation.z=s*.5;inner.add(b)});
+ }
+ group.rotation.order='YXZ';
+ return {group,inner,tail};
+}
+{ // spawn school: 4 neon tetras + 3 guppies + 2 corys
+ const defs=[
+  ['tetra',0x9fd8e8,0x22e6ff,0xff3344,.34],['tetra',0xa8e2f0,0x22e6ff,0xff3344,.32],
+  ['tetra',0x8fd0e8,0x33f0ff,0xff4455,.35],['tetra',0xb5e6f2,0x22e6ff,0xee2233,.31],
+  ['guppy',0xffc46b,0xff7a2a,0xff5fa2,.37],['guppy',0x7fe0c8,0x1a9e8a,0x37c8ff,.36],
+  ['guppy',0xd8b0ff,0x8a4dff,0xffd23f,.38],
+  ['cory',0xcbb894,0x6b5a43,0xa08a68,.43],['cory',0xbfae94,0x5d4f3a,0x96835f,.41]];
+ defs.forEach(([kind,bc,sc,tc,len],i)=>{
+  const {group,inner,tail}=makeSmallFish(kind,bc,sc,tc,len);
+  const isCory=kind==='cory';
+  const pos=isCory?new THREE.Vector3(i?1.05:-1.0,.42,i?.32:-.28)
+   :new THREE.Vector3(school.pos.x+(Math.random()-.5)*.8,1.0+Math.random()*.45,(Math.random()-.5)*.6);
+  group.position.copy(pos);scene.add(group);
+  const ang=i/7*Math.PI*2;
+  makeAgent(kind,group,pos,{
+   heading:Math.random()*6.28,cruise:isCory?.22:.5,maxSpeed:isCory?.55:1.1,
+   maxTurn:isCory?1.5:2.4,accel:isCory?.7:1.5,eatR:isCory?.15:.16,mouth:len*.55,
+   bounds:isCory?{x:1.44,z:.6,yMin:.34,yMax:.56}:{x:1.5,z:.66,yMin:.6,yMax:1.62},
+   offset:new THREE.Vector3(Math.cos(ang)*(.36+Math.random()*.3),
+    (Math.random()-.5)*.3,Math.sin(ang)*(.26+Math.random()*.22)),
+   tail,inner,bobAmp:.008});
+ });
+}
+// betta agent (group attached when the model loads)
+const bettaAgent=makeAgent('betta',null,new THREE.Vector3(-.4,1.15,.1),{
+ heading:1.2,cruise:.42,maxSpeed:.95,maxTurn:1.15,accel:.65,eatR:.34,mouth:.32,
+ bounds:{x:1.34,z:.54,yMin:.5,yMax:1.64},bobAmp:.014});
+const _to2=new THREE.Vector3();
+function updateAgent(a,dt,t){
+ if(!a.group)return;
+ a.stateT+=dt;
+ // ---- goal logic ----
+ if(a.claimed){
+  if(!foods.includes(a.claimed)){a.claimed=null;a.state='idle';a.idleT=.3}
+  else{a.goal.copy(a.claimed.mesh.position);
+   a.goal.y=THREE.MathUtils.clamp(a.goal.y,a.bounds.yMin,a.bounds.yMax);
+   if(a.state!=='food')setGoal(a,a.goal,'food')}}
+ else if(a.kind==='betta'&&performance.now()<attractUntil&&a.state!=='attract'){
+  setGoal(a,attractPoint,'attract');
+ }else if(a.kind==='betta'&&a.state==='attract'&&performance.now()>=attractUntil){
+  pickWander(a);
+ }else if(a.kind==='tetra'||a.kind==='guppy'){
+  if(a.state!=='school'){a.state='school';a.stateT=0;a.path=[]}
+  a.goal.copy(school.pos).add(a.offset);
+  a.goal.x=THREE.MathUtils.clamp(a.goal.x,-a.bounds.x,a.bounds.x);
+  a.goal.z=THREE.MathUtils.clamp(a.goal.z,-a.bounds.z,a.bounds.z);
+  a.goal.y=THREE.MathUtils.clamp(a.goal.y+Math.sin(t*.9+a.phase)*.05,a.bounds.yMin,a.bounds.yMax);
+ }else if(a.state==='idle'){
+  a.idleT-=dt;
+  if(a.idleT<=0)pickWander(a);
+ }else if(a.state==='wander'||a.state==='attract'){
+  const arrived=horizDist(a.pos,a.goal)<.17&&Math.abs(a.goal.y-a.pos.y)<.22;
+  if(arrived){a.state='idle';a.stateT=0;a.idleT=1.0+Math.random()*1.8;
+   if(a.kind==='betta'&&Math.random()<.4&&actions['Attack']){setAction('Attack');a.flareT=1.5}}
+  else if(a.stateT>16)pickWander(a); // never chase one target forever
+ }
+ if(a.flareT>0){a.flareT-=dt;if(a.flareT<=0)setAction('Swim')}
+ // ---- path following (Recast waypoints, direct fallback) ----
+ a.pathTimer-=dt;
+ if(a.state!=='idle'&&(a.pathTimer<=0||!a.path.length))refreshPath(a);
+ while(a.pathIdx<a.path.length-1&&(horizDist(a.pos,a.path[a.pathIdx])<.22||
+   ((a.path[a.pathIdx].x-a.pos.x)*Math.sin(a.heading)+(a.path[a.pathIdx].z-a.pos.z)*Math.cos(a.heading))<-.05))a.pathIdx++;
+ const wp=a.path[a.pathIdx]||a.goal;
+ // ---- steering vector: waypoint + separation + decor/glass repulsion ----
+ let dx=wp.x-a.pos.x,dz=wp.z-a.pos.z,rx=0,rz=0;
+ agents.forEach(o=>{if(o===a||!o.group)return;
+  const ox=a.pos.x-o.pos.x,oz=a.pos.z-o.pos.z,d2=ox*ox+oz*oz;
+  if(d2<.15&&d2>1e-6){const d=Math.sqrt(d2),w=(.39-d)/.39*1.7;rx+=ox/d*w;rz+=oz/d*w}});
+ if(a.pos.y<1.3)OBSTACLES.forEach(([ox,oz,r])=>{
+  const px=a.pos.x-ox,pz=a.pos.z-oz,d=Math.hypot(px,pz),min=r+.2;
+  if(d<min&&d>1e-4){const w=(min-d)/min*1.6;rx+=px/d*w;rz+=pz/d*w}});
+ const rLen=Math.hypot(rx,rz),rCap=a.state==='food'?.3:.55;
+ if(rLen>rCap){rx*=rCap/rLen;rz*=rCap/rLen}
+ dx+=rx;dz+=rz;
+ const b=a.bounds;
+ if(a.pos.x>b.x-.16)dx-=(a.pos.x-(b.x-.16))*3;
+ if(a.pos.x<-(b.x-.16))dx+=(-(b.x-.16)-a.pos.x)*3;
+ if(a.pos.z>b.z-.14)dz-=(a.pos.z-(b.z-.14))*3;
+ if(a.pos.z<-(b.z-.14))dz+=(-(b.z-.14)-a.pos.z)*3;
+ // ---- heading: turn-rate limited, eased (no spin-circling) ----
+ if(a.state==='idle'){
+  a.turnVel+=(0-a.turnVel)*Math.min(1,dt*3);
+  a.heading+=Math.sin(t*.7+a.phase)*.12*dt; // gentle hover sway
+ }else{
+  const diff=wrapAngle(Math.atan2(dx,dz)-a.heading);
+  const wantTurn=THREE.MathUtils.clamp(diff*2.7,-a.maxTurn,a.maxTurn);
+  a.turnVel+=(wantTurn-a.turnVel)*Math.min(1,dt*3.6);
+  a.turnVel=THREE.MathUtils.clamp(a.turnVel,-a.maxTurn,a.maxTurn);
+  a.heading+=a.turnVel*dt;
+  a._diff=diff;
+ }
+ // ---- speed: arrival slowdown + slow right down for sharp turns ----
+ let targetSpeed=0;
+ if(a.state!=='idle'){
+  targetSpeed=a.state==='food'?a.maxSpeed:a.cruise;
+  targetSpeed*=THREE.MathUtils.clamp(Math.cos(a._diff||0),a.state==='food'?.3:.14,1);
+  const dGoal=horizDist(a.pos,a.goal);
+  if(a.state!=='school')targetSpeed*=(a.state==='food'?.38:.15)+(a.state==='food'?.62:.85)*THREE.MathUtils.clamp(dGoal/.55,0,1);
+  else targetSpeed*=.35+.65*THREE.MathUtils.clamp(dGoal/.6,0,1);
+  if(a.state==='wander')targetSpeed*=.86+.14*Math.sin(t*1.4+a.phase);
+ }
+ a.speed+=THREE.MathUtils.clamp(targetSpeed-a.speed,-a.accel*1.7*dt,a.accel*dt);
+ a.pos.x+=Math.sin(a.heading)*a.speed*dt;
+ a.pos.z+=Math.cos(a.heading)*a.speed*dt;
+ // ---- vertical: eased toward goal height ----
+ const goalY=a.state==='idle'?a.pos.y:THREE.MathUtils.clamp(a.goal.y,b.yMin,b.yMax);
+ const wantVy=a.state==='idle'?0:THREE.MathUtils.clamp((goalY-a.pos.y)*1.5,-.34,.34);
+ a.vy+=(wantVy-a.vy)*Math.min(1,dt*3.2);
+ a.pos.y+=a.vy*dt;
+ if(a.pos.y<b.yMin){a.pos.y=b.yMin;a.vy=Math.max(a.vy,0)}
+ if(a.pos.y>b.yMax){a.pos.y=b.yMax;a.vy=Math.min(a.vy,0)}
+ a.pos.x=THREE.MathUtils.clamp(a.pos.x,-b.x,b.x);
+ a.pos.z=THREE.MathUtils.clamp(a.pos.z,-b.z,b.z);
+ // ---- orientation: nose-forward, upright, roll capped at 15 degrees ----
+ a.group.position.copy(a.pos);
+ a.group.position.y+=Math.sin(t*2.1+a.phase)*a.bobAmp*(a.state==='idle'?1.7:1);
+ a.group.rotation.y=a.heading;
+ const wantPitch=THREE.MathUtils.clamp(-Math.atan2(a.vy,Math.max(a.speed,.16)),-.3,.3);
+ a.pitch+=(wantPitch-a.pitch)*Math.min(1,dt*3);
+ a.group.rotation.x=a.pitch;
+ const wantRoll=THREE.MathUtils.clamp(-a.turnVel*.13,-.26,.26); // max ~15 deg banking
+ a.roll+=(wantRoll-a.roll)*Math.min(1,dt*2.8);
+ a.group.rotation.z=a.roll;
+ // ---- tail wag + body wiggle scale with speed ----
+ const wag=t*(5.5+a.speed*11)+a.phase;
+ if(a.tail)a.tail.rotation.y=Math.sin(wag)*(.32+.34*Math.min(1,a.speed/.6));
+ if(a.inner)a.inner.rotation.y=Math.sin(wag-.7)*.055*(0.5+Math.min(1,a.speed/.5));
+ // ---- eating ----
+ const mx=a.pos.x+Math.sin(a.heading)*a.mouth,mz=a.pos.z+Math.cos(a.heading)*a.mouth;
+ if(a.claimed&&foods.includes(a.claimed)){
+  const fp=a.claimed.mesh.position;
+  if(Math.hypot(fp.x-mx,fp.y-a.pos.y,fp.z-mz)<a.eatR)eatFlake(a,a.claimed);
+ }
+}
+function updateFish(dt,t){
+ updateSchool(dt);
+ assignFood();
+ agents.forEach(a=>updateAgent(a,dt,t));
+ // betta animation follows speed / idle
+ if(fish&&current&&bettaAgent.flareT<=0){
+  const want=bettaAgent.state==='idle'&&actions['Idle']?'Idle':
+   bettaAgent.speed>.62&&actions['SwimFast']?'SwimFast':'Swim';
+  if(actions[want]&&fishMode!==want)setAction(want);
+  if(current)current.timeScale=THREE.MathUtils.clamp(.65+bettaAgent.speed*1.15,.55,2.1);
+ }
+ if(gfx[10]&&fish&&frameNo%3===0){
+  const st=bettaAgent;
+  if(!trailInit){for(let i=0;i<TRAIL_N;i++){trailPos[i*3]=st.pos.x;trailPos[i*3+1]=st.pos.y;trailPos[i*3+2]=st.pos.z}trailInit=true}
+  trailPos.copyWithin(0,3);const o=(TRAIL_N-1)*3;
+  trailPos[o]=st.pos.x;trailPos[o+1]=st.pos.y;trailPos[o+2]=st.pos.z;
+  trailGeo.attributes.position.needsUpdate=true}
+}
+window.__fish=()=>agents.map(a=>({kind:a.kind,state:a.state,
+ x:+a.pos.x.toFixed(3),y:+a.pos.y.toFixed(3),z:+a.pos.z.toFixed(3),
+ heading:+a.heading.toFixed(3),rollDeg:+(a.roll*180/Math.PI).toFixed(1),
+ speed:+a.speed.toFixed(3),claimed:!!a.claimed}));
+window.__eaten=()=>eatenCount;
+
 // ---- betta ----
 let fish=null,mixer=null,actions={},current=null,fishMode='Swim';
-const fishState={pos:new THREE.Vector3(-.4,1.15,.1),heading:1.2,
- target:new THREE.Vector3(.9,1.2,-.2),speed:.25,turnVel:0,roll:0,pitchS:0};
+const fishState=bettaAgent; // unified agent (pos/heading/speed/roll)
 let attractUntil=0;const attractPoint=new THREE.Vector3();
 function attractFish(x,y,z,secs){attractPoint.set(
  THREE.MathUtils.clamp(x,-1.4,1.4),THREE.MathUtils.clamp(y,.5,1.7),
@@ -731,11 +1046,11 @@ decodeModel().then(buffer=>{
   const inner=gltf.scene;
   const box=new THREE.Box3().setFromObject(inner);
   const size=box.getSize(new THREE.Vector3());
-  const s=.92/Math.max(size.x,size.y,size.z); // ~0.92 long in a 3.6 tank
+  const s=.74/Math.max(size.x,size.y,size.z); // ~0.74 long (0.8x smaller) in a 3.6 tank
   inner.scale.setScalar(s);
   const c=box.getCenter(new THREE.Vector3());
   inner.position.set(-c.x*s,-c.y*s,-c.z*s);
-  fish=new THREE.Group();fish.add(inner);fish.position.copy(fishState.pos);
+  fish=new THREE.Group();fish.rotation.order='YXZ';fish.add(inner);fish.position.copy(fishState.pos);bettaAgent.group=fish;
   scene.add(fish);
   inner.traverse(o=>{if(o.isMesh){o.castShadow=true;
    (Array.isArray(o.material)?o.material:[o.material]).forEach(m=>{
@@ -949,63 +1264,7 @@ function animate(){
  else window.__phys={ballY:+ballMesh.position.y.toFixed(3),
   foodY:foods.length?+foods[0].mesh.position.y.toFixed(3):null,
   steps:physSteps,joltReady,foodCount:foods.length};
- // fish steering: food > attract point > wander; avoids glass via bounds+steer-back
- if(fish){
-  const st=fishState;
-  let goal=null,nearest=null,nd=1e9;
-  foods.forEach(f=>{const dd=f.mesh.position.distanceTo(st.pos);if(dd<nd){nd=dd;nearest=f}});
-  let feeding=false;
-  if(nearest&&nd<2.6){goal=nearest.mesh.position;feeding=true}
-  else if(performance.now()<attractUntil)goal=attractPoint;
-  else goal=st.target;
-  const mouth=_mouth.copy(st.pos).add(_fwd.set(Math.sin(st.heading)*.42,.05,Math.cos(st.heading)*.42));
-  if(nearest&&mouth.distanceTo(nearest.mesh.position)<.3){
-   burst(nearest.mesh.position.clone(),5,.35);
-   scene.remove(nearest.mesh);removeDyn(nearest);
-   foods.splice(foods.indexOf(nearest),1);
-  }else if(goal===st.target&&st.pos.distanceTo(st.target)<.45){
-   st.target.set((Math.random()-.5)*2.5,.55+Math.random()*1.05,(Math.random()-.5)*.95);
-  }
-  const to=_to.copy(goal).sub(st.pos);
-  // glass avoidance: steer goal inward near walls
-  if(st.pos.x>1.25)to.x-= (st.pos.x-1.25)*2.2;
-  if(st.pos.x<-1.25)to.x+=(-1.25-st.pos.x)*2.2;
-  if(st.pos.z>.5)to.z-=(st.pos.z-.5)*2.2;
-  if(st.pos.z<-.5)to.z+=(-.5-st.pos.z)*2.2;
-  const d=Math.hypot(to.x,to.z);
-  const desired=Math.atan2(to.x,to.z);
-  let diff=desired-st.heading;
-  while(diff>Math.PI)diff-=Math.PI*2;while(diff<-Math.PI)diff+=Math.PI*2;
-  const wantTurn=THREE.MathUtils.clamp(diff*2.4,-2.1,2.1);
-  st.turnVel+=(wantTurn-st.turnVel)*Math.min(1,dt*4.5);
-  st.heading+=st.turnVel*dt;
-  const base=feeding?.95:.5;
-  const turnFactor=THREE.MathUtils.clamp(Math.cos(diff),.25,1);
-  const nearFactor=THREE.MathUtils.clamp(d/1.1,.4,1);
-  const glide=feeding?1:.85+.15*Math.sin(t*1.7);
-  const targetSpeed=base*turnFactor*nearFactor*glide;
-  const accel=targetSpeed>st.speed?.9:1.5;
-  st.speed+=THREE.MathUtils.clamp(targetSpeed-st.speed,-accel*dt,accel*dt);
-  st.pos.x+=Math.sin(st.heading)*st.speed*dt;
-  st.pos.z+=Math.cos(st.heading)*st.speed*dt;
-  const vy=THREE.MathUtils.clamp(to.y,-1,1)*Math.min(1,st.speed*1.6)*.6;
-  st.pos.y=THREE.MathUtils.clamp(st.pos.y+vy*dt,.45,1.72);
-  st.pos.x=THREE.MathUtils.clamp(st.pos.x,-1.42,1.42);
-  st.pos.z=THREE.MathUtils.clamp(st.pos.z,-.62,.62);
-  fish.position.copy(st.pos);
-  fish.position.y+=Math.sin(t*2.2)*.018;
-  fish.rotation.y=st.heading; // model nose faces +Z
-  const wantRoll=THREE.MathUtils.clamp(-st.turnVel*.3,-.5,.5);
-  st.roll+=(wantRoll-st.roll)*Math.min(1,dt*5);fish.rotation.z=st.roll;
-  const wantPitch=THREE.MathUtils.clamp(-vy*.3,-.35,.35);
-  st.pitchS+=(wantPitch-st.pitchS)*Math.min(1,dt*4);fish.rotation.x=st.pitchS;
-  if(current)current.timeScale=THREE.MathUtils.clamp(.7+st.speed*1.1,.6,2.2);
-  if(gfx[10]&&frameNo%3===0){
-   if(!trailInit){for(let i=0;i<TRAIL_N;i++){trailPos[i*3]=st.pos.x;trailPos[i*3+1]=st.pos.y;trailPos[i*3+2]=st.pos.z}trailInit=true}
-   trailPos.copyWithin(0,3);const o=(TRAIL_N-1)*3;
-   trailPos[o]=st.pos.x;trailPos[o+1]=st.pos.y;trailPos[o+2]=st.pos.z;
-   trailGeo.attributes.position.needsUpdate=true}
- }
+ updateFish(dt,t);
  // bubbles rise from filter (every 2nd frame)
  if(frameNo%2===0){bubData.forEach((b,i)=>{
    b.y+=b.v*dt*2;if(b.y>TANK.waterY-.04){b.y=.4+Math.random()*.3;
@@ -1046,4 +1305,8 @@ if(params.get('physicstest')==='1'){const dbg=document.createElement('div');
  document.body.appendChild(dbg);
  setInterval(()=>{dbg.textContent='PHYS '+JSON.stringify(window.__phys)+' draws '+(window.__drawCalls||0)},400)}
 window.__feed=dropFood;window.__dropBall=dropBall;window.__setMode=setMode;
+if(params.get('fishtest')==='1'){setTimeout(()=>dropFood(.4,.1,8),900);
+ const dbg=document.createElement('div');dbg.className='pill';
+ dbg.style.cssText='top:100px;left:12px;z-index:8;font-size:12px';document.body.appendChild(dbg);
+ setInterval(()=>{dbg.textContent='FISH nav='+JSON.stringify(window.__nav)+' eaten='+eatenCount+' '+JSON.stringify(window.__fish()[7])},500)}
 </script></body></html>
