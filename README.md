@@ -28,4 +28,4 @@ jolt-part1/2.js, betta-model.js. No build step; serve over http(s).
 
 Made with ❤️ by Thirtéèn
 
-Fish v2: betta (0.8x, upright, <=15deg banking, arrival/idle/flare steering) + 4 neon tetras + 3 guppies (loose school) + 2 cory catfish (bottom). Recast Navigation (local recast/ core+generators+wasm-compat) builds a tank floor-plan navmesh avoiding rocks/driftwood/plants/filter/heater; fish pathfind in XZ with eased Y, nearest fish claims each food flake. Steering fallback if Recast fails.
+Fish v3: betta only (0.8x, upright, <=15deg banking, arrival/idle/flare steering). Recast Navigation (local recast/ core+generators+wasm-compat) builds a tank floor-plan navmesh avoiding rocks/driftwood/plants/filter/heater; the betta pathfinds in XZ with eased Y to food flakes, including settled gravel flakes, and eats them one at a time. Steering fallback if Recast fails.

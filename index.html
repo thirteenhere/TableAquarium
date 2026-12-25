@@ -98,7 +98,7 @@ import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
 import {mergeGeometries} from 'three/addons/utils/BufferGeometryUtils.js';
 import FastNoiseLite from './FastNoiseLite.js';
 import {BETTA_B64} from './betta-model.js';
-// table-aquarium-v2-fish-nav: Recast nav + school; v1: cheap defaults (gfx 1+8), DPR cap 1.25, dynamic quality
+// table-aquarium-v3-betta-only: Recast nav for betta only; v2 fish-nav; v1: cheap defaults (gfx 1+8), DPR cap 1.25, dynamic quality
 const params=new URLSearchParams(location.search);
 let SAFE=params.get('safe')==='1';
 try{if(sessionStorage.getItem('table-aqua-safe')==='1')SAFE=true}catch(e){}
@@ -750,8 +750,7 @@ function makeAgent(kind,group,pos,o){
   goal:pos.clone(),path:[],pathIdx:0,pathTimer:Math.random()*.6,pathGoal:new THREE.Vector3(1e9,0,0),
   state:'idle',stateT:0,idleT:.4+Math.random()*1.5,claimed:null,flareT:0,
   cruise:o.cruise,maxSpeed:o.maxSpeed,maxTurn:o.maxTurn,accel:o.accel,eatR:o.eatR,mouth:o.mouth,
-  bounds:o.bounds,phase:Math.random()*6.28,offset:o.offset||new THREE.Vector3(),
-  tail:o.tail||null,inner:o.inner||null,bobAmp:o.bobAmp??.012};
+  bounds:o.bounds,phase:Math.random()*6.28,bobAmp:o.bobAmp??.012};
  agents.push(a);return a;
 }
 function setGoal(a,goal,state){
@@ -779,40 +778,19 @@ function pickWander(a){
  }
  setGoal(a,best||new THREE.Vector3(0,(b.yMin+b.yMax)/2,0),'wander');
 }
-// schooling centre the tetras/guppies loosely follow
-const school={pos:new THREE.Vector3(.25,1.18,.05),target:new THREE.Vector3(-.85,1.28,-.12),timer:0};
-function updateSchool(dt){
- school.timer-=dt;
- const d=school.pos.distanceTo(school.target);
- if(d<.22||school.timer<0){
-  school.timer=7+Math.random()*6;
-  for(let i=0;i<10;i++){
-   const x=(Math.random()*2-1)*1.15,z=(Math.random()*2-1)*.42,y=.85+Math.random()*.65;
-   if(Math.hypot(x-school.pos.x,z-school.pos.z)>.95&&!insideObstacle(x,z,.12)){
-    school.target.set(x,y,z);break}}
- }
- const sp=.3*THREE.MathUtils.clamp(d/.7,.25,1);
- if(d>.01)school.pos.addScaledVector(
-  _v.copy(school.target).sub(school.pos).normalize(),Math.min(d,sp*dt));
-}
-// nearest fish claims each flake; corys take settled/bottom flakes
+// betta claims flakes one at a time, including settled gravel flakes
 function assignFood(){
- agents.forEach(a=>{if(a.claimed&&(!foods.includes(a.claimed)||
-   (a.kind!=='cory'&&a.claimed.settled&&a.claimed.mesh.position.y<.5)||
-   (a.state==='food'&&a.stateT>14))){
+ const a=bettaAgent;
+ if(a.claimed&&(!foods.includes(a.claimed)||(a.state==='food'&&a.stateT>20))){
   if(a.claimed.claimedBy===a)a.claimed.claimedBy=null;
-  a.claimed=null;if(a.state==='food'){a.state='idle';a.idleT=.3}}});
+  a.claimed=null;if(a.state==='food'){a.state='idle';a.idleT=.3}}
  foods.forEach(f=>{if(f.claimedBy&&f.claimedBy.claimed!==f)f.claimedBy=null});
- const pairs=[];
+ if(!a.group||a.claimed)return;
+ let best=null,bestD=1e9;
  foods.forEach(f=>{if(f.claimedBy||f.mesh.position.y>TANK.waterY+.06)return;
-  agents.forEach(a=>{if(!a.group||a.claimed)return;
-   if(a.kind==='cory'&&f.mesh.position.y>.78)return; // corys wait for sinking flakes
-   if(a.kind!=='cory'&&f.settled&&f.mesh.position.y<.5)return; // leave gravel flakes to corys
-   const d=a.pos.distanceTo(f.mesh.position);
-   if(d<3)pairs.push([d,a,f])})});
- pairs.sort((p,q)=>p[0]-q[0]);
- pairs.forEach(([d,a,f])=>{if(!a.claimed&&!f.claimedBy){
-  a.claimed=f;f.claimedBy=a;setGoal(a,f.mesh.position,'food')}});
+  const d=a.pos.distanceTo(f.mesh.position);
+  if(d<bestD){bestD=d;best=f}});
+ if(best){a.claimed=best;best.claimedBy=a;setGoal(a,best.mesh.position,'food')}
 }
 function eatFlake(a,f){
  burst(f.mesh.position.clone(),5,.35);
@@ -822,71 +800,10 @@ function eatFlake(a,f){
  a.claimed=null;eatenCount++;
  a.state='idle';a.idleT=.35+Math.random()*.7;a.stateT=0;
 }
-// ---- small procedural fish (tetras / guppies / corys), nose = +Z ----
-const _sphere=new THREE.SphereGeometry(.5,14,10);
-const _eyeMat=new THREE.MeshBasicMaterial({color:0x101418});
-function makeSmallFish(kind,bodyC,stripeC,tailC,len){
- const group=new THREE.Group(),inner=new THREE.Group();group.add(inner);
- const bodyMat=new THREE.MeshStandardMaterial({color:bodyC,roughness:.32,metalness:.35,
-  emissive:new THREE.Color(bodyC).multiplyScalar(.14)});
- const body=new THREE.Mesh(_sphere,bodyMat);
- const w=kind==='cory'?.34:kind==='guppy'?.27:.23,h=kind==='cory'?.36:.44;
- body.scale.set(len*w,len*h,len);body.castShadow=true;inner.add(body);
- const stripe=new THREE.Mesh(new THREE.BoxGeometry(len*w+.012,len*.055,len*.66),
-  new THREE.MeshStandardMaterial({color:stripeC,roughness:.3,emissive:stripeC,emissiveIntensity:.55}));
- stripe.position.set(0,len*.045,-len*.04);inner.add(stripe);
- const eyeGeo=mergeGeometries([
-  new THREE.SphereGeometry(len*.052,8,6).translate(len*w*.42,len*.07,len*.34),
-  new THREE.SphereGeometry(len*.052,8,6).translate(-len*w*.42,len*.07,len*.34)]);
- inner.add(new THREE.Mesh(eyeGeo,_eyeMat));
- const tailMat=new THREE.MeshStandardMaterial({color:tailC,roughness:.4,side:THREE.DoubleSide,
-  transparent:true,opacity:.92,emissive:new THREE.Color(tailC).multiplyScalar(.22)});
- const tail=new THREE.Group();tail.position.z=-len*.42;inner.add(tail);
- if(kind==='guppy'){ // big fan tail
-  const fan=new THREE.Mesh(new THREE.CircleGeometry(len*.34,14),tailMat);
-  fan.rotation.y=Math.PI/2;fan.scale.set(1,1.15,1);fan.position.z=-len*.3;tail.add(fan);
- }else{ // forked tail: two flattened cones
-  [-1,1].forEach(s=>{const c=new THREE.Mesh(new THREE.ConeGeometry(len*.13,len*.34,8),tailMat);
-   c.rotation.x=-Math.PI/2;c.rotation.y=s*.42;c.scale.x=.28;
-   c.position.set(s*len*.05,0,-len*.15);tail.add(c)});
- }
- const dorsal=new THREE.Mesh(new THREE.ConeGeometry(len*.11,len*.24,8),tailMat);
- dorsal.scale.x=.25;dorsal.position.set(0,len*h*.62,-len*.08);inner.add(dorsal);
- if(kind==='cory'){ // whisker barbels
-  const barMat=new THREE.MeshBasicMaterial({color:0xe8dcc4});
-  [-1,1].forEach(s=>{const b=new THREE.Mesh(new THREE.CylinderGeometry(.006,.003,len*.3,5),barMat);
-   b.position.set(s*len*.09,-len*.06,len*.52);b.rotation.x=Math.PI/2.3;b.rotation.z=s*.5;inner.add(b)});
- }
- group.rotation.order='YXZ';
- return {group,inner,tail};
-}
-{ // spawn school: 4 neon tetras + 3 guppies + 2 corys
- const defs=[
-  ['tetra',0x9fd8e8,0x22e6ff,0xff3344,.34],['tetra',0xa8e2f0,0x22e6ff,0xff3344,.32],
-  ['tetra',0x8fd0e8,0x33f0ff,0xff4455,.35],['tetra',0xb5e6f2,0x22e6ff,0xee2233,.31],
-  ['guppy',0xffc46b,0xff7a2a,0xff5fa2,.37],['guppy',0x7fe0c8,0x1a9e8a,0x37c8ff,.36],
-  ['guppy',0xd8b0ff,0x8a4dff,0xffd23f,.38],
-  ['cory',0xcbb894,0x6b5a43,0xa08a68,.43],['cory',0xbfae94,0x5d4f3a,0x96835f,.41]];
- defs.forEach(([kind,bc,sc,tc,len],i)=>{
-  const {group,inner,tail}=makeSmallFish(kind,bc,sc,tc,len);
-  const isCory=kind==='cory';
-  const pos=isCory?new THREE.Vector3(i?1.05:-1.0,.42,i?.32:-.28)
-   :new THREE.Vector3(school.pos.x+(Math.random()-.5)*.8,1.0+Math.random()*.45,(Math.random()-.5)*.6);
-  group.position.copy(pos);scene.add(group);
-  const ang=i/7*Math.PI*2;
-  makeAgent(kind,group,pos,{
-   heading:Math.random()*6.28,cruise:isCory?.22:.5,maxSpeed:isCory?.55:1.1,
-   maxTurn:isCory?1.5:2.4,accel:isCory?.7:1.5,eatR:isCory?.15:.16,mouth:len*.55,
-   bounds:isCory?{x:1.44,z:.6,yMin:.34,yMax:.56}:{x:1.5,z:.66,yMin:.6,yMax:1.62},
-   offset:new THREE.Vector3(Math.cos(ang)*(.36+Math.random()*.3),
-    (Math.random()-.5)*.3,Math.sin(ang)*(.26+Math.random()*.22)),
-   tail,inner,bobAmp:.008});
- });
-}
 // betta agent (group attached when the model loads)
 const bettaAgent=makeAgent('betta',null,new THREE.Vector3(-.4,1.15,.1),{
  heading:1.2,cruise:.42,maxSpeed:.95,maxTurn:1.15,accel:.65,eatR:.34,mouth:.32,
- bounds:{x:1.34,z:.54,yMin:.5,yMax:1.64},bobAmp:.014});
+ bounds:{x:1.34,z:.54,yMin:.4,yMax:1.64},bobAmp:.014});
 const _to2=new THREE.Vector3();
 function updateAgent(a,dt,t){
  if(!a.group)return;
@@ -901,12 +818,6 @@ function updateAgent(a,dt,t){
   setGoal(a,attractPoint,'attract');
  }else if(a.kind==='betta'&&a.state==='attract'&&performance.now()>=attractUntil){
   pickWander(a);
- }else if(a.kind==='tetra'||a.kind==='guppy'){
-  if(a.state!=='school'){a.state='school';a.stateT=0;a.path=[]}
-  a.goal.copy(school.pos).add(a.offset);
-  a.goal.x=THREE.MathUtils.clamp(a.goal.x,-a.bounds.x,a.bounds.x);
-  a.goal.z=THREE.MathUtils.clamp(a.goal.z,-a.bounds.z,a.bounds.z);
-  a.goal.y=THREE.MathUtils.clamp(a.goal.y+Math.sin(t*.9+a.phase)*.05,a.bounds.yMin,a.bounds.yMax);
  }else if(a.state==='idle'){
   a.idleT-=dt;
   if(a.idleT<=0)pickWander(a);
@@ -923,11 +834,8 @@ function updateAgent(a,dt,t){
  while(a.pathIdx<a.path.length-1&&(horizDist(a.pos,a.path[a.pathIdx])<.22||
    ((a.path[a.pathIdx].x-a.pos.x)*Math.sin(a.heading)+(a.path[a.pathIdx].z-a.pos.z)*Math.cos(a.heading))<-.05))a.pathIdx++;
  const wp=a.path[a.pathIdx]||a.goal;
- // ---- steering vector: waypoint + separation + decor/glass repulsion ----
+ // ---- steering vector: waypoint + decor/glass repulsion ----
  let dx=wp.x-a.pos.x,dz=wp.z-a.pos.z,rx=0,rz=0;
- agents.forEach(o=>{if(o===a||!o.group)return;
-  const ox=a.pos.x-o.pos.x,oz=a.pos.z-o.pos.z,d2=ox*ox+oz*oz;
-  if(d2<.15&&d2>1e-6){const d=Math.sqrt(d2),w=(.39-d)/.39*1.7;rx+=ox/d*w;rz+=oz/d*w}});
  if(a.pos.y<1.3)OBSTACLES.forEach(([ox,oz,r])=>{
   const px=a.pos.x-ox,pz=a.pos.z-oz,d=Math.hypot(px,pz),min=r+.2;
   if(d<min&&d>1e-4){const w=(min-d)/min*1.6;rx+=px/d*w;rz+=pz/d*w}});
@@ -957,8 +865,7 @@ function updateAgent(a,dt,t){
   targetSpeed=a.state==='food'?a.maxSpeed:a.cruise;
   targetSpeed*=THREE.MathUtils.clamp(Math.cos(a._diff||0),a.state==='food'?.3:.14,1);
   const dGoal=horizDist(a.pos,a.goal);
-  if(a.state!=='school')targetSpeed*=(a.state==='food'?.38:.15)+(a.state==='food'?.62:.85)*THREE.MathUtils.clamp(dGoal/.55,0,1);
-  else targetSpeed*=.35+.65*THREE.MathUtils.clamp(dGoal/.6,0,1);
+  targetSpeed*=(a.state==='food'?.38:.15)+(a.state==='food'?.62:.85)*THREE.MathUtils.clamp(dGoal/.55,0,1);
   if(a.state==='wander')targetSpeed*=.86+.14*Math.sin(t*1.4+a.phase);
  }
  a.speed+=THREE.MathUtils.clamp(targetSpeed-a.speed,-a.accel*1.7*dt,a.accel*dt);
@@ -983,10 +890,6 @@ function updateAgent(a,dt,t){
  const wantRoll=THREE.MathUtils.clamp(-a.turnVel*.13,-.26,.26); // max ~15 deg banking
  a.roll+=(wantRoll-a.roll)*Math.min(1,dt*2.8);
  a.group.rotation.z=a.roll;
- // ---- tail wag + body wiggle scale with speed ----
- const wag=t*(5.5+a.speed*11)+a.phase;
- if(a.tail)a.tail.rotation.y=Math.sin(wag)*(.32+.34*Math.min(1,a.speed/.6));
- if(a.inner)a.inner.rotation.y=Math.sin(wag-.7)*.055*(0.5+Math.min(1,a.speed/.5));
  // ---- eating ----
  const mx=a.pos.x+Math.sin(a.heading)*a.mouth,mz=a.pos.z+Math.cos(a.heading)*a.mouth;
  if(a.claimed&&foods.includes(a.claimed)){
@@ -995,7 +898,6 @@ function updateAgent(a,dt,t){
  }
 }
 function updateFish(dt,t){
- updateSchool(dt);
  assignFood();
  agents.forEach(a=>updateAgent(a,dt,t));
  // betta animation follows speed / idle
@@ -1308,5 +1210,5 @@ window.__feed=dropFood;window.__dropBall=dropBall;window.__setMode=setMode;
 if(params.get('fishtest')==='1'){setTimeout(()=>dropFood(.4,.1,8),900);
  const dbg=document.createElement('div');dbg.className='pill';
  dbg.style.cssText='top:100px;left:12px;z-index:8;font-size:12px';document.body.appendChild(dbg);
- setInterval(()=>{dbg.textContent='FISH nav='+JSON.stringify(window.__nav)+' eaten='+eatenCount+' '+JSON.stringify(window.__fish()[7])},500)}
+ setInterval(()=>{dbg.textContent='FISH nav='+JSON.stringify(window.__nav)+' eaten='+eatenCount+' '+JSON.stringify(window.__fish()[0])},500)}
 </script></body></html>
