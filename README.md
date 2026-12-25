@@ -1,4 +1,12 @@
-# Table Aquarium — Thirtéèn
+# Table Aquarium
+
+▶ **Live:** https://thirteenhere.github.io/TableAquarium/
+
+Realistic aquarium on a table with physics.
+
+Made with ❤️ by Thirtéèn
+
+---
 
 Realistic glass aquarium sitting on a wooden table in a room: procedural wood
 table + props (books, mug, potted plant, warm desk lamp), window daylight,
