@@ -84,7 +84,17 @@ button.on{background:#0e9bb5;border-color:#bff3ff}
 <label><input type="checkbox" data-gfx="8"> 9 Water distortion</label>
 <label><input type="checkbox" data-gfx="9"> 10 Bloom + god rays</label>
 <label><input type="checkbox" data-gfx="10"> 11 Motion trail</label>
-<label><input type="checkbox" data-gfx="11"> 12 Water depth / density</label></div>
+<label><input type="checkbox" data-gfx="11"> 12 Water depth / density</label>
+<label><input type="checkbox" data-gfx="12"> 13 Polyfork reef fish</label>
+<div style="font-size:11px;opacity:.85;line-height:1.5;padding-top:6px">Reef models by
+<a href="https://polyfork.dev" target="_blank" rel="noopener" style="color:#9fe4ff">Polyfork</a>, CC BY 4.0:
+<a href="https://polyfork.dev/asset/flame-angelfish-ce502b" target="_blank" rel="noopener" style="color:#9fe4ff">Flame Angelfish</a>,
+<a href="https://polyfork.dev/asset/banggai-cardinalfish-21f6fc" target="_blank" rel="noopener" style="color:#9fe4ff">Banggai Cardinalfish</a>,
+<a href="https://polyfork.dev/asset/firefish-base" target="_blank" rel="noopener" style="color:#9fe4ff">Firefish</a>,
+<a href="https://polyfork.dev/asset/foxface-rabbitfish-6a7006" target="_blank" rel="noopener" style="color:#9fe4ff">Foxface Rabbitfish</a>,
+corals <a href="https://polyfork.dev/asset/finger-leather-coral-a1ce23" target="_blank" rel="noopener" style="color:#9fe4ff">Finger Leather</a>,
+<a href="https://polyfork.dev/asset/hammer-coral-df4de0" target="_blank" rel="noopener" style="color:#9fe4ff">Hammer</a>,
+<a href="https://polyfork.dev/asset/torch-coral-ba58c2" target="_blank" rel="noopener" style="color:#9fe4ff">Torch</a></div></div>
 <div id="bar">
 <button id="feedBtn">🍽️ Feed</button>
 <button id="ballBtn">🪩 Drop ball</button>
@@ -99,7 +109,7 @@ import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
 import {mergeGeometries} from 'three/addons/utils/BufferGeometryUtils.js';
 import FastNoiseLite from './FastNoiseLite.js';
 import {BETTA_B64} from './betta-model.js';
-// table-aquarium-v4-water-depth: volume tint+haze+plankton; v3-betta-only: Recast nav for betta only; v2 fish-nav; v1: cheap defaults (gfx 1+8), DPR cap 1.25, dynamic quality
+// table-aquarium-v5-polyfork-reef: Polyfork fish+corals toggle13; v4-water-depth: volume tint+haze+plankton; v3-betta-only: Recast nav for betta only; v2 fish-nav; v1: cheap defaults (gfx 1+8), DPR cap 1.25, dynamic quality
 const params=new URLSearchParams(location.search);
 let SAFE=params.get('safe')==='1';
 try{if(sessionStorage.getItem('table-aqua-safe')==='1')SAFE=true}catch(e){}
@@ -1016,13 +1026,73 @@ decodeModel().then(buffer=>{
  },err=>{console.error(err);if(window.__loadFail)window.__loadFail('Could not load betta 😕');startRender()});
 }).catch(err=>{console.error(err);if(window.__loadFail)window.__loadFail('Could not load betta 😕');startRender()});
 
-// ---- graphics panel (11 toggles, cheap defaults 1+8) ----
+
+// ---- Polyfork reef fish + corals (lazy, toggle 13, CC BY 4.0) ----
+const reefGroup=new THREE.Group();scene.add(reefGroup);
+const reefFish=[];let reefLoaded=false,reefLoading=false;
+const REEF_FISH=[
+ {id:'flame-angelfish-ce502b',h:.32,speed:.32},
+ {id:'banggai-cardinalfish-21f6fc',h:.41,speed:.26},
+ {id:'banggai-cardinalfish-21f6fc',h:.41,speed:.3,clone:true},
+ {id:'firefish-base',h:.24,speed:.38},
+ {id:'foxface-rabbitfish-6a7006',h:.41,speed:.28}];
+const REEF_CORAL=[
+ {id:'finger-leather-coral-a1ce23',x:-1.28,z:-.46,ry:.6},
+ {id:'hammer-coral-df4de0',x:1.32,z:-.5,ry:2.1},
+ {id:'torch-coral-ba58c2',x:1.02,z:.56,ry:4.0}];
+function reefTarget(f){
+ f.target.set((Math.random()*2-1)*1.42,.58+Math.random()*1.02,(Math.random()*2-1)*.6)}
+function addReefFish(obj,def,i){
+ obj.traverse(o=>{if(o.isMesh){o.castShadow=false;o.receiveShadow=false}});
+ const holder=new THREE.Group();holder.add(obj);
+ obj.position.y=-def.h/2; // model origin is bottom-centre
+ holder.position.set((i-2)*.62,.85+(i%3)*.32,(i%2?.34:-.34));
+ reefGroup.add(holder);
+ const f={holder,vel:new THREE.Vector3(def.speed,0,0),target:new THREE.Vector3(),
+  speed:def.speed,ph:Math.random()*9,heading:Math.PI/2};
+ reefTarget(f);reefFish.push(f)}
+async function loadReef(){
+ if(reefLoaded||reefLoading||SAFE)return;reefLoading=true;
+ const loader=new GLTFLoader();
+ try{
+  for(let i=0;i<REEF_FISH.length;i++){const def=REEF_FISH[i];
+   // skinned meshes: load each individual (clone breaks skeleton), HTTP cache dedupes
+   const g=await loader.loadAsync('https://polyfork.dev/cdn/'+def.id+'.glb');
+   addReefFish(g.scene,def,i)}
+  for(const def of REEF_CORAL){
+   const g=await loader.loadAsync('https://polyfork.dev/cdn/'+def.id+'.glb');
+   const c=g.scene;c.position.set(def.x,TANK.gravelY-.03,def.z);c.rotation.y=def.ry;
+   c.traverse(o=>{if(o.isMesh){o.castShadow=false;o.receiveShadow=false}});
+   reefGroup.add(c)}
+  reefLoaded=true;window.__reefReady=true;
+ }catch(e){console.warn('Polyfork reef unavailable',e)}
+ reefLoading=false}
+function updateReef(dt,t){
+ if(!reefGroup.visible||!reefFish.length)return;
+ for(const f of reefFish){
+  const p=f.holder.position;
+  const to=new THREE.Vector3().subVectors(f.target,p);
+  if(to.length()<.28)reefTarget(f);
+  to.normalize().multiplyScalar(f.speed);
+  f.vel.lerp(to,Math.min(1,dt*1.4));
+  p.addScaledVector(f.vel,dt);
+  p.x=THREE.MathUtils.clamp(p.x,-1.52,1.52);
+  p.y=THREE.MathUtils.clamp(p.y,.5,1.72);
+  p.z=THREE.MathUtils.clamp(p.z,-.66,.66);
+  const want=Math.atan2(f.vel.x,f.vel.z);
+  let dh=want-f.heading;while(dh>Math.PI)dh-=Math.PI*2;while(dh<-Math.PI)dh+=Math.PI*2;
+  f.heading+=dh*Math.min(1,dt*3);
+  f.holder.rotation.set(Math.sin(t*2.1+f.ph)*.06,
+   f.heading+Math.sin(t*7+f.ph)*.14,Math.sin(t*3+f.ph)*.05)}}
+setTimeout(()=>{if(gfx[12])loadReef()},1600);
+
+// ---- graphics panel (13 toggles, cheap defaults 1+8+12+13) ----
 const GFX_KEY='table-aqua-gfx-v2';
-let gfx=[true,false,false,false,false,false,false,true,false,false,false,true]; // 1+8+12 water depth
+let gfx=[true,false,false,false,false,false,false,true,false,false,false,true,true]; // 1+8+12+13 reef
 try{const saved=JSON.parse(localStorage.getItem(GFX_KEY))||
   JSON.parse(localStorage.getItem('table-aqua-gfx-v1'));
- if(Array.isArray(saved)&&(saved.length===12||saved.length===11)&&!SAFE){
-  gfx=saved.map(Boolean);if(gfx.length===11)gfx.push(true)}}catch(e){}
+ if(Array.isArray(saved)&&saved.length>=11&&saved.length<=13&&!SAFE){
+  gfx=saved.map(Boolean);while(gfx.length<13)gfx.push(true)}}catch(e){}
 let prevGfx=null,qualityLevel=0;
 function applyGfx(){
  const prev=prevGfx||gfx.map(()=>null),changed=i=>prev[i]!==gfx[i];
@@ -1065,6 +1135,7 @@ function applyGfx(){
  guard('bloom',async()=>{godGroup.visible=!!gfx[9];
   useComposer=!!gfx[9]&&qualityLevel<3&&!SAFE&&(composer?true:await ensureComposer())});
  guard('trail',()=>{trail.visible=!!gfx[10];if(!gfx[10])trailInit=false});
+ guard('reef',()=>{reefGroup.visible=!!gfx[12]&&!SAFE;if(gfx[12])loadReef()});
  prevGfx=[...gfx];
  try{localStorage.setItem(GFX_KEY,JSON.stringify(gfx))}catch(e){}
 }
@@ -1233,6 +1304,7 @@ function animate(){
   foodY:foods.length?+foods[0].mesh.position.y.toFixed(3):null,
   steps:physSteps,joltReady,foodCount:foods.length};
  updateFish(dt,t);
+ updateReef(dt,t);
  // bubbles rise from filter (every 2nd frame)
  if(frameNo%2===0){bubData.forEach((b,i)=>{
    b.y+=b.v*dt*2;if(b.y>TANK.waterY-.04){b.y=.4+Math.random()*.3;
